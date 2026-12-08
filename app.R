@@ -1,8 +1,3 @@
-# =====================================================================
-# app.R : application Shiny de suivi des athlètes en rollers
-# =====================================================================
-
-# ---- 1. Packages ------------------------------------------------------
 packages <- c("shiny", "shinydashboard", "tidyverse", "plotly", "DT")
 manquants <- packages[!(packages %in% rownames(installed.packages()))]
 if (length(manquants) > 0) install.packages(manquants)
@@ -13,13 +8,11 @@ library(tidyverse)
 library(plotly)
 library(DT)
 
-# ---- 2. Colonnes attendues dans les fichiers --------------------------
 colonnes_seances <- c("date", "athlete", "type", "duree_min", "distance_km",
                       "vitesse_moy", "vitesse_max", "fc_moy", "fc_repos", "rpe")
 colonnes_tests   <- c("date", "athlete", "sprint_200m_s", "squat_kg",
                       "cmj_cm", "dist_12min_m")
 
-# ---- 3. Fonctions de préparation des données -------------------------
 # Charge d'une séance = durée (min) x RPE / 10
 preparer_seances <- function(df) {
   df |>
