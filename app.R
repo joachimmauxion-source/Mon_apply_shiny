@@ -26,7 +26,6 @@ preparer_tests <- function(df) {
     arrange(date)
 }
 
-# ---- 4. Données par défaut -------------------------------------------
 seances_init <- read.csv("seances.csv", fileEncoding = "UTF-8-BOM") |>
   preparer_seances()
 tests_init <- read.csv("tests.csv", fileEncoding = "UTF-8-BOM") |>
