@@ -1,0 +1,166 @@
+---
+title: "Suivi des athlètes en rollers"
+subtitle: "Projet R Shiny : tableau de bord d'entraînement"
+author:
+  - "Prénom1 NOM1"
+  - "Prénom2 NOM2"
+date: today
+date-format: "DD/MM/YYYY"
+lang: fr
+format:
+  html:
+    toc: true
+    toc-title: "Sommaire"
+    number-sections: true
+    theme: cosmo
+    embed-resources: true
+---
+
+::: {.callout-note}
+## Application déployée (bonus)
+URL de l'application : **<https://REMPLACER-PAR-L-URL-DE-VOTRE-APPLICATION>**
+
+*(À compléter après le déploiement, ou à supprimer si l'application n'est pas déployée.)*
+:::
+
+```{r}
+#| label: setup
+#| include: false
+library(knitr)
+seances <- read.csv("data/seances.csv", fileEncoding = "UTF-8-BOM")
+tests   <- read.csv("data/tests.csv",   fileEncoding = "UTF-8-BOM")
+```
+
+# Contexte et objectifs
+
+Nous avons créé une application **R Shiny** pour suivre l'entraînement d'athlètes de rollers de vitesse. L'application doit permettre :
+
+- de visualiser un **athlète** seul (vitesse, charge, fréquence cardiaque, fraîcheur, profil physique) ;
+- de **comparer** les athlètes entre eux (vitesse, force, endurance, fraîcheur) ;
+- de rester **simple et visuelle** : uniquement les indicateurs utiles, avec des filtres communs (période, athlètes).
+
+# Les données
+
+Les données sont **simulées** (script `data/generer_donnees.R`) pour `r length(unique(seances$athlete))` athlètes fictifs, du 1er juin au 6 décembre 2026. Elles se composent de deux fichiers.
+
+**Séances d'entraînement** (`data/seances.csv`) : `r nrow(seances)` séances.
+
+| Colonne | Signification |
+|---|---|
+| `date`, `athlete` | date de la séance et nom de l'athlète |
+| `type` | Endurance, Vitesse, Côtes, Récupération ou Compétition |
+| `duree_min`, `distance_km` | durée (minutes) et distance (km) |
+| `vitesse_moy`, `vitesse_max` | vitesse moyenne et maximale (km/h) |
+| `fc_moy`, `fc_repos` | fréquence cardiaque moyenne de la séance et de repos (bpm) |
+| `rpe` | effort perçu de 1 (très facile) à 10 (maximal) |
+
+**Tests physiques** (`data/tests.csv`) : `r nrow(tests)` tests, un test toutes les 5 semaines par athlète.
+
+| Colonne | Qualité mesurée |
+|---|---|
+| `sprint_200m_s` | vitesse (temps sur 200 m, plus petit = meilleur) |
+| `squat_kg` | force (charge au squat) |
+| `cmj_cm` | puissance des jambes (hauteur de saut) |
+| `dist_12min_m` | endurance (distance parcourue en 12 minutes) |
+
+Aperçu des séances :
+
+```{r}
+#| label: apercu
+kable(head(seances, 5))
+```
+
+# Organisation du projet
+
+L'application suit la structure à trois fichiers vue en cours (`global.R`, `ui.R`, `server.R`).
+
+```
+projet_rollers/
+├── projet_rollers.Rproj   # projet RStudio
+├── global.R               # packages, données, fonctions, couleurs
+├── ui.R                   # interface (shinydashboard)
+├── server.R               # calculs et sorties
+├── data/
+│   ├── seances.csv
+│   ├── tests.csv
+│   └── generer_donnees.R  # script de simulation
+└── presentation.qmd       # ce document
+```
+
+# Fonctionnalités
+
+L'application est un tableau de bord (`shinydashboard`) avec six onglets. La barre latérale contient deux filtres communs : la **période** et les **athlètes**.
+
+| Onglet | Ce qu'on y voit |
+|---|---|
+| **Vue d'ensemble** | 4 indicateurs clés (séances, distance, charge, record de vitesse), carte de chaleur de la charge par semaine et par athlète, distance totale, tableau résumé |
+| **Un athlète** | fraîcheur, forme, fatigue et record ; évolution de la vitesse (par type de séance) ; courbe de fraîcheur ; charge hebdomadaire par type ; profil comparé au groupe ; fréquence cardiaque ; répartition des séances |
+| **Comparaison** | une variable au choix (vitesse, distance, charge...) pour plusieurs athlètes : évolution semaine par semaine et distribution (boxplots), avec filtre sur le type de séance |
+| **Tests physiques** | un test au choix (vitesse, force, puissance, endurance) : évolution, dernier résultat, progression depuis le premier test |
+| **Fraîcheur** | courbes de fraîcheur, état de chaque athlète en fin de période, explication des seuils |
+| **Données** | tableau consultable, téléchargement en CSV, import facultatif de ses propres fichiers |
+
+Les graphiques sont interactifs (`plotly`) : survol pour lire les valeurs, zoom, masquage d'un athlète en cliquant dans la légende. Chaque athlète garde la même couleur dans tous les graphiques.
+
+## La fraîcheur
+
+La fraîcheur est calculée avec le modèle de Banister, très utilisé en suivi d'entraînement.
+
+1. **Charge d'une séance** = durée (min) × RPE / 10.
+2. **Forme** = moyenne mobile exponentielle de la charge journalière sur 42 jours.
+3. **Fatigue** = même calcul sur 7 jours.
+4. **Fraîcheur** = forme − fatigue.
+
+| Fraîcheur | État |
+|---|---|
+| > 5 | Frais |
+| de -10 à 5 | Équilibré |
+| de -25 à -10 | Fatigué |
+| < -25 | Surmenage |
+
+Le calcul est fait sur tout l'historique, puis limité à la période choisie, pour que la forme ne reparte pas de zéro quand on change de période.
+
+## Le profil par rapport au groupe
+
+Dans l'onglet « Un athlète », quatre qualités sont notées de 0 à 100, la meilleure valeur du groupe valant 100 : vitesse (record de vitesse), force (squat), puissance (CMJ) et endurance (distance en 12 min). Elles sont comparées à la moyenne du groupe.
+
+# Notions du cours utilisées
+
+| Notion du cours | Utilisation dans l'application |
+|---|---|
+| Fichiers `global.R`, `ui.R`, `server.R` | chargement unique des packages, des données et des fonctions |
+| Listes `input` et `output` | `selectInput`, `radioButtons`, `dateRangeInput`, `selectizeInput`, `fileInput`... |
+| `renderxxx` / `xxxOutput` | `renderPlotly`, `renderDT`, `renderValueBox`, `renderUI`... |
+| `renderUI` et `uiOutput` | liste des athlètes construite à partir des données (qui peuvent être importées) |
+| Package `shinydashboard` | structure en tableau de bord : en-tête, menu, `box`, `valueBox`, onglets |
+| `reactive` | `seances_f()`, `fraicheur()`, `profil_groupe()`... calculés une seule fois et réutilisés par plusieurs graphiques |
+| `observe` | mise à jour de la période quand on importe de nouvelles données |
+| `fileInput` et `downloadHandler` | import et export de fichiers CSV |
+| `validate` / `req` | messages clairs quand aucune donnée ne correspond aux filtres |
+| `plotly`, `DT` | graphiques et tableaux dynamiques |
+
+# Lancer l'application
+
+1. Décompresser le dossier, puis ouvrir `projet_rollers.Rproj` dans RStudio.
+2. Ouvrir `ui.R` (ou `server.R`) et cliquer sur **Run App**.
+
+Les packages nécessaires (`shiny`, `shinydashboard`, `tidyverse`, `plotly`, `DT`) sont installés automatiquement au premier lancement s'ils manquent. Aucune modification du code n'est nécessaire : les chemins sont relatifs au dossier du projet.
+
+Depuis la console, on peut aussi utiliser `shiny::runApp("chemin/vers/projet_rollers")`.
+
+# Déploiement (bonus)
+
+L'application peut être déployée sur Posit Connect Cloud avec le package `rsconnect` :
+
+```r
+rsconnect::connectCloudUser()
+rsconnect::deployApp(appDir = ".")
+```
+
+*(Section à adapter selon le déploiement réellement effectué.)*
+
+# Limites et pistes d'amélioration
+
+- Les données sont simulées : avec des données réelles, il suffit de remplacer les deux fichiers de `data/` (ou de les importer dans l'application) en gardant les mêmes colonnes.
+- Le calcul de la charge repose sur le RPE ; avec des capteurs de puissance, on pourrait utiliser une charge plus précise.
+- Pistes : objectifs de compétition, alertes automatiques quand un athlète passe en « Surmenage », export d'un rapport PDF par athlète.

@@ -3,7 +3,7 @@
     "path": "C:/Users/joach/OneDrive/Bureau/STAPS/Master/M1/Visualisation_donnee/DataVisuJM/app.R",
     "project_path": "app.R",
     "type": "r_source",
-    "hash": "2531788143",
+    "hash": "4266058521",
     "contents": "",
     "dirty": false,
     "created": 1796723845351.0,
@@ -11,14 +11,16 @@
     "relative_order": 1,
     "properties": {
         "source_window_id": "",
-        "Source": "Source"
+        "Source": "Source",
+        "cursorPosition": "38,24",
+        "scrollLine": "34"
     },
     "folds": "",
-    "lastKnownWriteTime": 1791999834,
+    "lastKnownWriteTime": 1796731475,
     "encoding": "UTF-8",
     "collab_server": "",
     "source_window": "",
-    "last_content_update": 1791999834,
+    "last_content_update": 1796731475767,
     "read_only": false,
     "read_only_alternatives": []
 }
