@@ -3,7 +3,6 @@ library(tidyverse)
 library(plotly)
 library(DT)
 
-# Recherche des fichiers de données dans le projet
 fichiers_roller <- list.files(path = ".", pattern = "\\.(txt|csv)$", ignore.case = TRUE, recursive = TRUE, full.names = TRUE)
 if (length(fichiers_roller) == 0) {
   fichiers_roller <- list.files(path = "..", pattern = "\\.(txt|csv)$", ignore.case = TRUE, recursive = TRUE, full.names = TRUE)
@@ -11,10 +10,10 @@ if (length(fichiers_roller) == 0) {
 fichiers_roller <- fichiers_roller[!str_detect(basename(fichiers_roller), "bilan_roller")]
 
 if (length(fichiers_roller) == 0) {
-  stop("Aucun fichier TXT ou CSV trouvé. Définir le répertoire de travail sur le dossier de données.")
+  stop("Aucun fichier TXT ou CSV trouvé.")
 }
 
-# Fonctions utilitaires
+
 t_cible <- function(t_s, d_m, m) {
   i <- which(d_m >= m)[1]
   if (is.na(i)) return(NA_real_) else return(round(t_s[i], 2))
@@ -30,7 +29,6 @@ v_fixe <- function(t_s, v, sec) {
   if (is.na(i)) return(NA_real_) else return(round(v[i], 1))
 }
 
-# Lecture et synthèse des fichiers avec map2 (package purrr)
 liste_essais <- map2(fichiers_roller, seq_along(fichiers_roller), \(f, idx) {
   meta <- readLines(f, n = 1, warn = FALSE) |> str_split(";") |> pluck(1)
   hz <- suppressWarnings(as.numeric(str_replace(meta[2], ",", ".")))
@@ -115,7 +113,6 @@ liste_essais <- map2(fichiers_roller, seq_along(fichiers_roller), \(f, idx) {
 
 essais_init <- bind_rows(liste_essais) |> arrange(date, date_heure)
 
-# Interface utilisateur Shiny standard
 ui <- fluidPage(
   titlePanel("Suivi Roller"),
   
@@ -161,7 +158,6 @@ ui <- fluidPage(
   )
 )
 
-# Serveur Shiny
 server <- function(input, output, session) {
   
   output$tab_groupe_records <- renderDT({
