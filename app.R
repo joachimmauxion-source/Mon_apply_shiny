@@ -8,269 +8,161 @@ library(tidyverse)
 library(plotly)
 library(DT)
 
-colonnes_seances <- c("date", "athlete", "type", "duree_min", "distance_km",
-                      "vitesse_moy", "vitesse_max", "fc_moy", "fc_repos", "rpe")
-colonnes_tests   <- c("date", "athlete", "sprint_200m_s", "squat_kg",
-                      "cmj_cm", "dist_12min_m")
 
-# Charge d'une séance = durée (min) x RPE / 10
-preparer_seances <- function(df) {
-  df |>
-    mutate(date = as.Date(date), charge = duree_min * rpe / 10) |>
-    arrange(date)
+fichiers_roller <- list.files(path = ".", pattern = "\\.(txt|csv)$", ignore.case = TRUE, recursive = TRUE, full.names = TRUE)
+if (length(fichiers_roller) == 0) {
+  fichiers_roller <- list.files(path = "..", pattern = "\\.(txt|csv)$", ignore.case = TRUE, recursive = TRUE, full.names = TRUE)
+}
+fichiers_roller <- fichiers_roller[!grepl("bilan_roller", basename(fichiers_roller), ignore.case = TRUE)]
+
+if (length(fichiers_roller) == 0) {
+  stop("Aucun fichier TXT ou CSV trouvé. Définis le répertoire de travail sur ton dossier de données.")
 }
 
-preparer_tests <- function(df) {
-  df |>
-    mutate(date = as.Date(date)) |>
-    arrange(date)
+
+# Fonctions utilitaires
+t_cible <- function(t_s, d_m, m) {
+  i <- which(d_m >= m)[1]
+  if (is.na(i)) NA_real_ else round(t_s[i], 2)
 }
 
-seances_init <- read.csv("seances.csv", fileEncoding = "UTF-8-BOM") |>
-  preparer_seances()
-tests_init <- read.csv("tests.csv", fileEncoding = "UTF-8-BOM") |>
-  preparer_tests()
-
-types_seances <- sort(unique(seances_init$type))
-
-# ---- 5. Calcul de la fraîcheur (modèle de Banister) -------------------
-moyenne_mobile_exp <- function(x, n) {
-  alpha <- 2 / (n + 1)
-  y <- numeric(length(x))
-  precedent <- 0
-  for (i in seq_along(x)) {
-    precedent <- alpha * x[i] + (1 - alpha) * precedent
-    y[i] <- precedent
-  }
-  y
+t_palier <- function(t_s, v, cible) {
+  i <- which(v >= cible)[1]
+  if (is.na(i)) NA_real_ else round(t_s[i], 2)
 }
 
-calcul_fraicheur <- function(seances) {
-  seances |>
-    group_by(athlete, date) |>
-    summarise(charge = sum(charge), .groups = "drop") |>
-    complete(athlete, date = seq(min(date), max(date), by = "day"),
-             fill = list(charge = 0)) |>
-    arrange(athlete, date) |>
-    group_by(athlete) |>
-    mutate(forme     = moyenne_mobile_exp(charge, 42),
-           fatigue   = moyenne_mobile_exp(charge, 7),
-           fraicheur = forme - fatigue) |>
-    ungroup()
+v_fixe <- function(t_s, v, sec) {
+  i <- which(t_s >= sec)[1]
+  if (is.na(i)) NA_real_ else round(v[i], 1)
 }
 
-etat_fraicheur <- function(x) {
-  cut(x, breaks = c(-Inf, -25, -10, 5, Inf),
-      labels = c("Surmenage", "Fatigué", "Équilibré", "Frais"))
-}
+# Lecture et synthèse des fichiers
+essais_init <- map2_dfr(fichiers_roller, seq_along(fichiers_roller), \(f, idx) {
+  meta <- readLines(f, n = 1, warn = FALSE) |> str_split(";") |> pluck(1)
+  hz <- suppressWarnings(as.numeric(str_replace(meta[2], ",", ".")))
+  if (is.na(hz) || hz <= 0) hz <- 24
+  
+  horodatage <- str_extract(meta[12], "\\d{2}/\\d{2}/\\d{4}\\s+\\d{2}:\\d{2}:\\d{2}")
+  d_str <- str_extract(meta[12], "\\d{2}/\\d{2}/\\d{4}")
+  
+  dt_jour <- if (!is.na(d_str)) as.Date(d_str, format = "%d/%m/%Y") else as.Date(file.info(f)$mtime)
+  dt_label <- if (!is.na(horodatage)) str_replace(horodatage, "\\s+", " à ") else format(file.info(f)$mtime, "%d/%m/%Y à %H:%M:%S")
+  
+  base_nom <- tools::file_path_sans_ext(basename(f))
+  patineur <- str_remove_all(base_nom, "[0-9_\\-]+") |> str_trim() |> str_to_title()
+  if (patineur == "") patineur <- "Athlète"
+  
+  raw <- tryCatch(
+    read_delim(f, delim = ";", skip = 1, col_names = c("ms", "kmh", "ok", "v"),
+               locale = locale(decimal_mark = ","), show_col_types = FALSE),
+    error = function(e) NULL
+  )
+  if (is.null(raw) || nrow(raw) < 10) return(NULL)
+  
+  dat <- raw |>
+    select(ms, kmh) |>
+    drop_na() |>
+    mutate(
+      sec = (ms - first(ms)) / 1000,
+      ms_v = kmh / 3.6,
+      pas = c(1 / hz, diff(sec)),
+      dist = cumsum(ms_v * pas)
+    )
+  
+  pic_v <- max(dat$kmh, na.rm = TRUE)
+  pos_pic <- which.max(dat$kmh)
+  t_pic <- round(dat$sec[pos_pic], 2)
+  t_zone90 <- round(sum(dat$pas[dat$kmh >= 0.90 * pic_v], na.rm = TRUE), 2)
+  
+  fin <- dat |> filter(row_number() >= pos_pic, kmh >= 0.5 * pic_v)
+  v_sortie <- if (nrow(fin) > 0) last(fin$kmh) else pic_v
+  chute_pct <- round(((pic_v - v_sortie) / pic_v) * 100, 1)
+  
+  depart <- dat |> filter(sec <= 2)
+  acc_init <- if (nrow(depart) > 1) round((last(depart$ms_v) - first(depart$ms_v)) / max(depart$sec), 2) else NA_real_
+  
+  tibble(
+    essai_id = idx,
+    athlete = patineur,
+    date = dt_jour,
+    date_heure = dt_label,
+    duree_s = round(max(dat$sec), 2),
+    distance_m = round(max(dat$dist), 1),
+    vmoy_kmh = round(mean(dat$kmh, na.rm = TRUE), 1),
+    vmax_kmh = round(pic_v, 1),
+    t_atteinte_vmax = t_pic,
+    t_sup_90_vmax = t_zone90,
+    decroissance_pct = chute_pct,
+    v_1s = v_fixe(dat$sec, dat$kmh, 1),
+    v_2s = v_fixe(dat$sec, dat$kmh, 2),
+    v_3s = v_fixe(dat$sec, dat$kmh, 3),
+    t_10m = t_cible(dat$sec, dat$dist, 10),
+    t_20m = t_cible(dat$sec, dat$dist, 20),
+    t_50m = t_cible(dat$sec, dat$dist, 50),
+    t_15kmh = t_palier(dat$sec, dat$kmh, 15),
+    t_25kmh = t_palier(dat$sec, dat$kmh, 25),
+    t_30kmh = t_palier(dat$sec, dat$kmh, 30),
+    acc_demarrage = acc_init
+  )
+}) |> arrange(date, date_heure)
 
-# ---- 6. Couleurs ------------------------------------------------------
-couleurs_etat <- c("Surmenage" = "#dd4b39", "Fatigué" = "#f39c12",
-                   "Équilibré" = "#00a65a", "Frais" = "#3c8dbc")
-couleur_box   <- c("Surmenage" = "red", "Fatigué" = "yellow",
-                   "Équilibré" = "green", "Frais" = "blue")
-couleurs_types <- c("Endurance" = "#3c8dbc", "Vitesse" = "#dd4b39",
-                    "Côtes" = "#f39c12", "Récupération" = "#00a65a",
-                    "Compétition" = "#605ca8")
 
-# ---- 7. Choix proposés à l'utilisateur -------------------------------
-choix_variables <- c("Vitesse moyenne (km/h)" = "vitesse_moy",
-                     "Vitesse maximale (km/h)" = "vitesse_max",
-                     "Distance (km)" = "distance_km",
-                     "Durée (min)" = "duree_min",
-                     "Fréquence cardiaque moyenne (bpm)" = "fc_moy",
-                     "Charge d'entraînement" = "charge")
-
-choix_tests <- c("Vitesse : sprint 200 m (s)" = "sprint_200m_s",
-                 "Force : squat (kg)" = "squat_kg",
-                 "Puissance : saut CMJ (cm)" = "cmj_cm",
-                 "Endurance : distance en 12 min (m)" = "dist_12min_m")
-
-# ---- 8. Thème commun des graphiques ----------------------------------
-theme_app <- theme_minimal(base_size = 12)
-
-
-# =====================================================================
-# INTERFACE (ui)
-# =====================================================================
 ui <- dashboardPage(
   skin = "blue",
-  
-  dashboardHeader(title = "Suivi Rollers"),
+  dashboardHeader(title = "Suivi Roller"),
   
   dashboardSidebar(
     sidebarMenu(
-      id = "menu",
-      menuItem("Vue d'ensemble", tabName = "ensemble", icon = icon("chart-line")),
-      menuItem("Un athlète", tabName = "athlete", icon = icon("user")),
-      menuItem("Comparaison", tabName = "comparaison", icon = icon("users")),
-      menuItem("Tests physiques", tabName = "tests", icon = icon("bolt")),
-      menuItem("Fraîcheur", tabName = "fraicheur", icon = icon("heart")),
-      menuItem("Données", tabName = "donnees", icon = icon("table"))
-    ),
-    hr(),
-    dateRangeInput(
-      inputId = "periode", label = "Période",
-      start = min(seances_init$date), end = max(seances_init$date),
-      min = min(seances_init$date), max = max(seances_init$date),
-      format = "dd/mm/yyyy", language = "fr", separator = " au "
-    ),
-    uiOutput("choix_athletes")
+      menuItem("Groupe", tabName = "groupe", icon = icon("users")),
+      menuItem("Individuel", tabName = "individuel", icon = icon("user"))
+    )
   ),
   
   dashboardBody(
     tabItems(
-      
-      # ===== 1. Vue d'ensemble =====
       tabItem(
-        tabName = "ensemble",
+        tabName = "groupe",
         fluidRow(
-          valueBoxOutput("vb_seances", width = 3),
-          valueBoxOutput("vb_distance", width = 3),
-          valueBoxOutput("vb_charge", width = 3),
-          valueBoxOutput("vb_record", width = 3)
+          box(title = "Records personnels par athlète", status = "primary", solidHeader = TRUE, width = 12,
+              DTOutput("tab_groupe_records"))
         ),
         fluidRow(
-          box(title = "Charge d'entraînement par semaine et par athlète",
-              status = "primary", solidHeader = TRUE, width = 8,
-              plotlyOutput("plot_heatmap", height = "350px")),
-          box(title = "Distance totale (km)",
-              status = "primary", solidHeader = TRUE, width = 4,
-              plotlyOutput("plot_distance", height = "350px"))
-        ),
-        fluidRow(
-          box(title = "Résumé par athlète",
-              status = "primary", solidHeader = TRUE, width = 12,
-              DTOutput("tab_classement"))
+          box(title = "Distance totale (m) et Durée cumulée (s) par personne", status = "primary", solidHeader = TRUE, width = 12,
+              plotlyOutput("plot_groupe_vol", height = "380px"))
         )
       ),
       
-      # ===== 2. Un athlète =====
       tabItem(
-        tabName = "athlete",
+        tabName = "individuel",
         fluidRow(
-          box(width = 12, uiOutput("choix_athlete"))
+          box(width = 6, selectInput("sel_athlete", "1. Sélectionner l'athlète :", choices = sort(unique(essais_init$athlete)))),
+          box(width = 6, uiOutput("ui_sel_date"))
+        ),
+        
+        uiOutput("titre_records_ath"),
+        fluidRow(
+          valueBoxOutput("vb_ind_vmax_rp", width = 3),
+          valueBoxOutput("vb_ind_acc_rp", width = 3),
+          valueBoxOutput("vb_ind_dist_tot", width = 3),
+          valueBoxOutput("vb_ind_duree_tot", width = 3)
         ),
         fluidRow(
-          valueBoxOutput("vb_fraicheur", width = 3),
-          valueBoxOutput("vb_forme", width = 3),
-          valueBoxOutput("vb_fatigue", width = 3),
-          valueBoxOutput("vb_vmax", width = 3)
+          valueBoxOutput("vb_ind_10m_rp", width = 4),
+          valueBoxOutput("vb_ind_20m_rp", width = 4),
+          valueBoxOutput("vb_ind_50m_rp", width = 4)
+        ),
+        
+        hr(),
+        uiOutput("titre_seance_ath"),
+        fluidRow(
+          box(title = "Indicateurs clés de la séance", status = "info", solidHeader = TRUE, width = 6,
+              DTOutput("tab_seance_detail")),
+          box(title = "Temps de passage (Distances & Paliers) et Vitesses fixes", status = "info", solidHeader = TRUE, width = 6,
+              DTOutput("tab_seance_splits"))
         ),
         fluidRow(
-          box(title = "Vitesse", status = "primary", solidHeader = TRUE, width = 6,
-              radioButtons("vitesse_ath", label = NULL, inline = TRUE,
-                           choices = c("Vitesse maximale" = "vitesse_max",
-                                       "Vitesse moyenne" = "vitesse_moy")),
-              plotlyOutput("plot_ath_vitesse", height = "280px")),
-          box(title = "Fraîcheur", status = "primary", solidHeader = TRUE, width = 6,
-              plotlyOutput("plot_ath_fraicheur", height = "335px"))
-        ),
-        fluidRow(
-          box(title = "Charge hebdomadaire par type de séance",
-              status = "primary", solidHeader = TRUE, width = 6,
-              plotlyOutput("plot_ath_charge", height = "300px")),
-          box(title = "Profil par rapport au groupe (100 = meilleur du groupe)",
-              status = "primary", solidHeader = TRUE, width = 6,
-              plotlyOutput("plot_ath_profil", height = "300px"))
-        ),
-        fluidRow(
-          box(title = "Fréquence cardiaque", status = "primary", solidHeader = TRUE, width = 6,
-              plotlyOutput("plot_ath_fc", height = "300px")),
-          box(title = "Nombre de séances par type", status = "primary", solidHeader = TRUE, width = 6,
-              plotlyOutput("plot_ath_types", height = "300px"))
-        )
-      ),
-      
-      # ===== 3. Comparaison =====
-      tabItem(
-        tabName = "comparaison",
-        fluidRow(
-          box(width = 6, selectInput("var_comp", "Variable à comparer",
-                                     choices = choix_variables)),
-          box(width = 6, selectInput("type_comp", "Type de séance",
-                                     choices = c("Toutes", types_seances)))
-        ),
-        fluidRow(
-          box(title = "Évolution (moyenne par séance, semaine par semaine)",
-              status = "primary", solidHeader = TRUE, width = 12,
-              plotlyOutput("plot_comp_evol", height = "350px"))
-        ),
-        fluidRow(
-          box(title = "Distribution par athlète",
-              status = "primary", solidHeader = TRUE, width = 12,
-              plotlyOutput("plot_comp_box", height = "350px"))
-        )
-      ),
-      
-      # ===== 4. Tests physiques =====
-      tabItem(
-        tabName = "tests",
-        fluidRow(
-          box(width = 12, selectInput("test", "Choisir un test", choices = choix_tests))
-        ),
-        fluidRow(
-          box(title = "Évolution des résultats",
-              status = "primary", solidHeader = TRUE, width = 12,
-              plotlyOutput("plot_tests_evol", height = "330px"))
-        ),
-        fluidRow(
-          box(title = "Dernier test", status = "primary", solidHeader = TRUE, width = 6,
-              plotlyOutput("plot_tests_dernier", height = "330px")),
-          box(title = "Progression depuis le premier test (%)",
-              status = "primary", solidHeader = TRUE, width = 6,
-              plotlyOutput("plot_tests_progres", height = "330px"))
-        )
-      ),
-      
-      # ===== 5. Fraîcheur =====
-      tabItem(
-        tabName = "fraicheur",
-        fluidRow(
-          box(title = "Évolution de la fraîcheur",
-              status = "primary", solidHeader = TRUE, width = 12,
-              plotlyOutput("plot_fra_evol", height = "350px"))
-        ),
-        fluidRow(
-          box(title = "Fraîcheur à la fin de la période",
-              status = "primary", solidHeader = TRUE, width = 6,
-              plotlyOutput("plot_fra_actuelle", height = "320px")),
-          box(title = "Comment lire la fraîcheur ?",
-              status = "info", solidHeader = TRUE, width = 6,
-              p("La ", strong("fraîcheur"), " est la différence entre la ",
-                strong("forme"), " (charge moyenne des 42 derniers jours) et la ",
-                strong("fatigue"), " (charge moyenne des 7 derniers jours)."),
-              tags$ul(
-                tags$li(strong("Frais"), " (> 5) : prêt pour une compétition."),
-                tags$li(strong("Équilibré"), " (-10 à 5) : charge bien tolérée."),
-                tags$li(strong("Fatigué"), " (-25 à -10) : fatigue importante."),
-                tags$li(strong("Surmenage"), " (< -25) : risque de blessure.")
-              ),
-              p("Charge d'une séance = durée (min) × RPE / 10.")
-          )
-        )
-      ),
-      
-      # ===== 6. Données =====
-      tabItem(
-        tabName = "donnees",
-        fluidRow(
-          box(title = "Tableau de données", status = "primary", solidHeader = TRUE, width = 8,
-              radioButtons("jeu", label = NULL, inline = TRUE,
-                           choices = c("Séances" = "seances", "Tests" = "tests")),
-              DTOutput("table_donnees"),
-              br(),
-              downloadButton("telecharger", "Télécharger en CSV")),
-          box(title = "Importer vos données (facultatif)", status = "warning",
-              solidHeader = TRUE, width = 4,
-              p("Sans fichier, l'application utilise les données du dossier ",
-                code("data/"), ". Les fichiers importés doivent avoir les mêmes colonnes."),
-              radioButtons("sep", "Séparateur", inline = TRUE,
-                           choices = c("Virgule" = ",", "Point-virgule" = ";")),
-              fileInput("f_seances", "Séances (CSV)", accept = ".csv"),
-              fileInput("f_tests", "Tests (CSV)", accept = ".csv"),
-              helpText("Colonnes des séances : ", paste(colonnes_seances, collapse = ", ")),
-              helpText("Colonnes des tests : ", paste(colonnes_tests, collapse = ", ")))
+          box(title = "Comparaison Séance vs Records (Personnel & Groupe)", status = "primary", solidHeader = TRUE, width = 12,
+              plotlyOutput("plot_ind_comparaison", height = "340px"))
         )
       )
     )
@@ -278,451 +170,167 @@ ui <- dashboardPage(
 )
 
 
-# =====================================================================
-# SERVEUR (server)
-# =====================================================================
 server <- function(input, output, session) {
   
-  # ===== 1. DONNÉES (objets réactifs) =====
-  
-  seances <- reactive({
-    if (is.null(input$f_seances)) return(seances_init)
-    df <- read.csv(input$f_seances$datapath, sep = input$sep,
-                   fileEncoding = "UTF-8-BOM")
-    if (!all(colonnes_seances %in% names(df))) {
-      showNotification("Fichier de séances ignoré : colonnes manquantes ou mauvais séparateur.",
-                       type = "error")
-      return(seances_init)
-    }
-    preparer_seances(df)
+  output$tab_groupe_records <- renderDT({
+    essais_init |>
+      group_by(Athlète = athlete) |>
+      summarise(
+        `Nb essais` = n(),
+        `Vmax record (km/h)` = max(vmax_kmh, na.rm = TRUE),
+        `Accél. démarrage max (m/s²)` = max(acc_demarrage, na.rm = TRUE),
+        `Record 0-10m (s)` = min(t_10m, na.rm = TRUE),
+        `Record 0-20m (s)` = min(t_20m, na.rm = TRUE),
+        `Record 0-50m (s)` = min(t_50m, na.rm = TRUE),
+        .groups = "drop"
+      ) |>
+      datatable(rownames = FALSE, options = list(dom = "t", scrollX = TRUE))
   })
   
-  tests <- reactive({
-    if (is.null(input$f_tests)) return(tests_init)
-    df <- read.csv(input$f_tests$datapath, sep = input$sep,
-                   fileEncoding = "UTF-8-BOM")
-    if (!all(colonnes_tests %in% names(df))) {
-      showNotification("Fichier de tests ignoré : colonnes manquantes ou mauvais séparateur.",
-                       type = "error")
-      return(tests_init)
-    }
-    preparer_tests(df)
-  })
-  
-  liste_athletes <- reactive(sort(unique(seances()$athlete)))
-  
-  # Une couleur fixe par athlète
-  couleurs <- reactive({
-    noms <- liste_athletes()
-    setNames(scales::hue_pal()(length(noms)), noms)
-  })
-  
-  # Si de nouvelles données sont importées, on adapte la période
-  observe({
-    d <- seances()$date
-    updateDateRangeInput(session, "periode", start = min(d), end = max(d),
-                         min = min(d), max = max(d))
-  })
-  
-  seances_f <- reactive({
-    d <- seances() |>
-      filter(date >= input$periode[1], date <= input$periode[2])
-    validate(need(nrow(d) > 0, "Aucune séance sur la période choisie."))
-    d
-  })
-  
-  seances_fa <- reactive({
-    req(input$athletes)
-    seances_f() |> filter(athlete %in% input$athletes)
-  })
-  
-  fraicheur <- reactive(calcul_fraicheur(seances()))
-  
-  fraicheur_f <- reactive({
-    fraicheur() |>
-      filter(date >= input$periode[1], date <= input$periode[2])
-  })
-  
-  fraicheur_actuelle <- reactive({
-    fraicheur_f() |>
+  output$plot_groupe_vol <- renderPlotly({
+    d <- essais_init |>
       group_by(athlete) |>
-      slice_max(date, n = 1, with_ties = FALSE) |>
-      ungroup() |>
-      mutate(etat = etat_fraicheur(fraicheur))
-  })
-  
-  derniers_tests <- reactive({
-    tests() |>
-      filter(date <= input$periode[2]) |>
-      group_by(athlete) |>
-      slice_max(date, n = 1, with_ties = FALSE) |>
-      ungroup()
-  })
-  
-  profil_groupe <- reactive({
-    v <- seances_f() |>
-      group_by(athlete) |>
-      summarise(Vitesse = max(vitesse_max), .groups = "drop")
-    t <- derniers_tests() |>
-      transmute(athlete, Force = squat_kg, Puissance = cmj_cm,
-                Endurance = dist_12min_m)
-    left_join(v, t, by = "athlete") |>
-      pivot_longer(-athlete, names_to = "qualite", values_to = "valeur") |>
-      group_by(qualite) |>
-      mutate(score = round(100 * valeur / max(valeur, na.rm = TRUE), 1)) |>
-      ungroup()
-  })
-  
-  # ===== 2. ENTRÉES CRÉÉES PAR LE SERVEUR (renderUI) =====
-  
-  output$choix_athletes <- renderUI({
-    selectizeInput("athletes", "Athlètes", choices = liste_athletes(),
-                   selected = liste_athletes(), multiple = TRUE)
-  })
-  
-  output$choix_athlete <- renderUI({
-    selectInput("athlete", "Choisir un athlète", choices = liste_athletes())
-  })
-  
-  # ===== 3. VUE D'ENSEMBLE =====
-  
-  output$vb_seances <- renderValueBox({
-    valueBox(nrow(seances_fa()), "Séances", icon = icon("calendar"), color = "blue")
-  })
-  
-  output$vb_distance <- renderValueBox({
-    valueBox(paste(round(sum(seances_fa()$distance_km)), "km"),
-             "Distance totale", icon = icon("road"), color = "green")
-  })
-  
-  output$vb_charge <- renderValueBox({
-    valueBox(round(sum(seances_fa()$charge)),
-             "Charge d'entraînement totale", icon = icon("fire"), color = "orange")
-  })
-  
-  output$vb_record <- renderValueBox({
-    d <- seances_fa() |> slice_max(vitesse_max, n = 1, with_ties = FALSE)
-    valueBox(paste(d$vitesse_max, "km/h"),
-             paste("Record de vitesse :", d$athlete),
-             icon = icon("trophy"), color = "purple")
-  })
-  
-  output$plot_heatmap <- renderPlotly({
-    d <- seances_fa() |>
-      mutate(semaine = floor_date(date, "week", week_start = 1)) |>
-      group_by(athlete, semaine) |>
-      summarise(charge = round(sum(charge)), .groups = "drop")
-    p <- ggplot(d) +
-      aes(x = semaine, y = athlete, fill = charge) +
-      geom_tile(width = 7, color = "white") +
-      scale_fill_gradient(low = "#ffffcc", high = "#bd0026") +
-      labs(x = NULL, y = NULL, fill = "Charge") +
-      theme_app
-    ggplotly(p)
-  })
-  
-  output$plot_distance <- renderPlotly({
-    d <- seances_fa() |>
-      group_by(athlete) |>
-      summarise(distance = round(sum(distance_km)), .groups = "drop")
-    p <- ggplot(d) +
-      aes(x = reorder(athlete, distance), y = distance, fill = athlete) +
-      geom_col(show.legend = FALSE) +
-      coord_flip() +
-      scale_fill_manual(values = couleurs()) +
-      labs(x = NULL, y = "Distance (km)") +
-      theme_app
-    ggplotly(p)
-  })
-  
-  output$tab_classement <- renderDT({
-    resume <- seances_fa() |>
-      group_by(athlete) |>
-      summarise(`Séances` = n(),
-                `Distance (km)` = round(sum(distance_km)),
-                `Vitesse moy. (km/h)` = round(mean(vitesse_moy), 1),
-                `Vitesse max (km/h)` = round(max(vitesse_max), 1),
-                `Charge totale` = round(sum(charge)),
-                .groups = "drop")
-    fra <- fraicheur_actuelle() |>
-      transmute(athlete, `Fraîcheur` = round(fraicheur, 1), `État` = as.character(etat))
-    resume |>
-      left_join(fra, by = "athlete") |>
-      rename(`Athlète` = athlete) |>
-      arrange(desc(`Vitesse max (km/h)`)) |>
-      datatable(rownames = FALSE, options = list(dom = "t", pageLength = 10))
-  })
-  
-  # ===== 4. UN ATHLÈTE =====
-  
-  d_ath <- reactive({
-    req(input$athlete)
-    d <- seances_f() |> filter(athlete == input$athlete)
-    validate(need(nrow(d) > 0, "Aucune séance pour cet athlète sur la période."))
-    d
-  })
-  
-  fra_ath <- reactive({
-    req(input$athlete)
-    fraicheur_actuelle() |> filter(athlete == input$athlete)
-  })
-  
-  output$vb_fraicheur <- renderValueBox({
-    f <- fra_ath()
-    valueBox(round(f$fraicheur, 1), paste("Fraîcheur :", f$etat),
-             icon = icon("heart"), color = unname(couleur_box[as.character(f$etat)]))
-  })
-  
-  output$vb_forme <- renderValueBox({
-    valueBox(round(fra_ath()$forme, 1), "Forme (charge sur 42 jours)",
-             icon = icon("chart-line"), color = "light-blue")
-  })
-  
-  output$vb_fatigue <- renderValueBox({
-    valueBox(round(fra_ath()$fatigue, 1), "Fatigue (charge sur 7 jours)",
-             icon = icon("fire"), color = "orange")
-  })
-  
-  output$vb_vmax <- renderValueBox({
-    valueBox(paste(max(d_ath()$vitesse_max), "km/h"), "Record de vitesse",
-             icon = icon("bolt"), color = "purple")
-  })
-  
-  output$plot_ath_vitesse <- renderPlotly({
-    d <- d_ath() |> mutate(vitesse = .data[[input$vitesse_ath]])
-    p <- ggplot(d) +
-      aes(x = date, y = vitesse) +
-      geom_point(aes(color = type), size = 2, alpha = 0.7) +
-      geom_smooth(se = FALSE, color = "grey30", method = "loess", formula = y ~ x) +
-      scale_color_manual(values = couleurs_types) +
-      labs(x = NULL, y = "Vitesse (km/h)", color = "Type") +
-      theme_app
-    ggplotly(p)
-  })
-  
-  output$plot_ath_fraicheur <- renderPlotly({
-    req(input$athlete)
-    d <- fraicheur_f() |>
-      filter(athlete == input$athlete) |>
-      select(date, Forme = forme, Fatigue = fatigue, `Fraîcheur` = fraicheur) |>
-      pivot_longer(-date, names_to = "mesure", values_to = "valeur") |>
-      mutate(valeur = round(valeur, 1))
-    p <- ggplot(d) +
-      aes(x = date, y = valeur, color = mesure) +
-      geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
-      geom_line(linewidth = 0.8) +
-      scale_color_manual(values = c("Forme" = "#3c8dbc", "Fatigue" = "#f39c12",
-                                    "Fraîcheur" = "#00a65a")) +
-      labs(x = NULL, y = "Unités de charge", color = NULL) +
-      theme_app
-    ggplotly(p)
-  })
-  
-  output$plot_ath_charge <- renderPlotly({
-    d <- d_ath() |>
-      mutate(semaine = floor_date(date, "week", week_start = 1)) |>
-      group_by(semaine, type) |>
-      summarise(charge = round(sum(charge)), .groups = "drop")
-    p <- ggplot(d) +
-      aes(x = semaine, y = charge, fill = type) +
-      geom_col() +
-      scale_fill_manual(values = couleurs_types) +
-      labs(x = NULL, y = "Charge hebdomadaire", fill = "Type") +
-      theme_app
-    ggplotly(p)
-  })
-  
-  output$plot_ath_profil <- renderPlotly({
-    req(input$athlete)
-    d <- profil_groupe()
-    ath <- d |> filter(athlete == input$athlete) |>
-      transmute(qualite, score, groupe = "Athlète")
-    moy <- d |> group_by(qualite) |>
-      summarise(score = round(mean(score, na.rm = TRUE), 1), .groups = "drop") |>
-      mutate(groupe = "Moyenne du groupe")
-    d2 <- bind_rows(ath, moy) |>
-      mutate(qualite = factor(qualite, levels = c("Vitesse", "Force", "Puissance", "Endurance")))
-    p <- ggplot(d2) +
-      aes(x = qualite, y = score, fill = groupe) +
+      summarise(
+        `Distance totale (m)` = sum(distance_m, na.rm = TRUE),
+        `Durée totale (s)` = sum(duree_s, na.rm = TRUE),
+        .groups = "drop"
+      ) |>
+      pivot_longer(-athlete, names_to = "Indicateur", values_to = "Valeur")
+    
+    p <- ggplot(d, aes(x = athlete, y = Valeur, fill = Indicateur)) +
       geom_col(position = "dodge") +
-      scale_fill_manual(values = c("Athlète" = "#3c8dbc", "Moyenne du groupe" = "grey70")) +
-      labs(x = NULL, y = "Score (0-100)", fill = NULL) +
-      theme_app
+      labs(x = "Athlète", y = "Total cumulé", fill = NULL) +
+      theme_minimal()
     ggplotly(p)
   })
   
-  output$plot_ath_fc <- renderPlotly({
-    d <- d_ath() |>
-      select(date, `FC moyenne (séance)` = fc_moy, `FC de repos` = fc_repos) |>
-      pivot_longer(-date, names_to = "mesure", values_to = "bpm")
-    p <- ggplot(d) +
-      aes(x = date, y = bpm, color = mesure) +
-      geom_point(alpha = 0.6) +
-      geom_smooth(se = FALSE, method = "loess", formula = y ~ x) +
-      scale_color_manual(values = c("FC moyenne (séance)" = "#dd4b39", "FC de repos" = "#605ca8")) +
-      labs(x = NULL, y = "bpm", color = NULL) +
-      theme_app
+  
+  donnees_ath <- reactive({
+    req(input$sel_athlete)
+    essais_init |> filter(athlete == input$sel_athlete)
+  })
+  
+  output$titre_records_ath <- renderUI({
+    h4(strong(paste("Records personnels et bilan global de", input$sel_athlete)))
+  })
+  
+  output$titre_seance_ath <- renderUI({
+    h4(strong(paste("Analyse détaillée de la séance de", input$sel_athlete)))
+  })
+  
+  output$ui_sel_date <- renderUI({
+    d <- donnees_ath()
+    choix <- setNames(d$essai_id, d$date_heure)
+    selectInput("sel_essai", "2. Sélectionner la date et l'heure :", choices = choix)
+  })
+  
+  output$vb_ind_vmax_rp <- renderValueBox({
+    val <- max(donnees_ath()$vmax_kmh, na.rm = TRUE)
+    valueBox(paste(val, "km/h"), paste("Record Vmax (", input$sel_athlete, ")"), icon = icon("bolt"), color = "red")
+  })
+  output$vb_ind_acc_rp <- renderValueBox({
+    val <- max(donnees_ath()$acc_demarrage, na.rm = TRUE)
+    valueBox(paste(val, "m/s²"), "Record Accélération", icon = icon("rocket"), color = "orange")
+  })
+  output$vb_ind_dist_tot <- renderValueBox({
+    val <- round(sum(donnees_ath()$distance_m, na.rm = TRUE), 0)
+    valueBox(paste(val, "m"), "Distance totale cumulée", icon = icon("road"), color = "blue")
+  })
+  output$vb_ind_duree_tot <- renderValueBox({
+    val <- round(sum(donnees_ath()$duree_s, na.rm = TRUE), 0)
+    valueBox(paste(val, "s"), "Durée totale cumulée", icon = icon("clock"), color = "purple")
+  })
+  
+  output$vb_ind_10m_rp <- renderValueBox({
+    val <- min(donnees_ath()$t_10m, na.rm = TRUE)
+    valueBox(if (is.infinite(val)) "N/A" else paste(val, "s"), "Record 0-10m", icon = icon("stopwatch"), color = "olive")
+  })
+  output$vb_ind_20m_rp <- renderValueBox({
+    val <- min(donnees_ath()$t_20m, na.rm = TRUE)
+    valueBox(if (is.infinite(val)) "N/A" else paste(val, "s"), "Record 0-20m", icon = icon("stopwatch"), color = "green")
+  })
+  output$vb_ind_50m_rp <- renderValueBox({
+    val <- min(donnees_ath()$t_50m, na.rm = TRUE)
+    valueBox(if (is.infinite(val)) "N/A" else paste(val, "s"), "Record 0-50m", icon = icon("stopwatch"), color = "teal")
+  })
+  
+  seance_sel <- reactive({
+    req(input$sel_essai)
+    donnees_ath() |> filter(essai_id == input$sel_essai) |> slice(1)
+  })
+  
+  output$tab_seance_detail <- renderDT({
+    s <- seance_sel()
+    tibble(
+      Indicateur = c("Distance (m)", "Durée (s)", "Vitesse moyenne (km/h)", "Vitesse max (km/h)",
+                     "Temps d'atteinte Vmax (s)", "Temps > 90% Vmax (s)",
+                     "Indice décroissance vitesse (%)", "Accélération démarrage (m/s²)"),
+      Valeur = c(s$distance_m, s$duree_s, s$vmoy_kmh, s$vmax_kmh,
+                 s$t_atteinte_vmax, s$t_sup_90_vmax, s$decroissance_pct, s$acc_demarrage)
+    ) |> datatable(rownames = FALSE, options = list(dom = "t", pageLength = 10))
+  })
+  
+  output$tab_seance_splits <- renderDT({
+    s <- seance_sel()
+    tibble(
+      Repère = c("Vitesse à 1s (km/h)", "Vitesse à 2s (km/h)", "Vitesse à 3s (km/h)",
+                 "Passage 0-10m (s)", "Passage 0-20m (s)", "Passage 0-50m (s)",
+                 "Palier 15 km/h (s)", "Palier 25 km/h (s)", "Palier 30 km/h (s)"),
+      Valeur = c(s$v_1s, s$v_2s, s$v_3s, s$t_10m, s$t_20m, s$t_50m, s$t_15kmh, s$t_25kmh, s$t_30kmh)
+    ) |> datatable(rownames = FALSE, options = list(dom = "t", pageLength = 10))
+  })
+  
+  output$plot_ind_comparaison <- renderPlotly({
+    ath <- donnees_ath()
+    s <- seance_sel()
+    
+    rp_vmax <- max(ath$vmax_kmh, na.rm = TRUE)
+    rp_vmoy <- max(ath$vmoy_kmh, na.rm = TRUE)
+    rp_acc  <- max(ath$acc_demarrage, na.rm = TRUE)
+    rp_20m  <- min(ath$t_20m, na.rm = TRUE)
+    
+    grp_vmax <- max(essais_init$vmax_kmh, na.rm = TRUE)
+    grp_vmoy <- max(essais_init$vmoy_kmh, na.rm = TRUE)
+    grp_acc  <- max(essais_init$acc_demarrage, na.rm = TRUE)
+    grp_20m  <- min(essais_init$t_20m, na.rm = TRUE)
+    
+    comp <- tibble(
+      Critère = c("Vitesse Max", "Vitesse Moyenne", "Accél. Démarrage", "Explosivité 0-20m"),
+      Pct_Seance = round(c(
+        (s$vmax_kmh / rp_vmax) * 100,
+        (s$vmoy_kmh / rp_vmoy) * 100,
+        (s$acc_demarrage / rp_acc) * 100,
+        if (!is.na(s$t_20m) && is.finite(rp_20m)) (rp_20m / s$t_20m) * 100 else NA_real_
+      ), 1),
+      Pct_Record_Groupe = round(c(
+        (grp_vmax / rp_vmax) * 100,
+        (grp_vmoy / rp_vmoy) * 100,
+        (grp_acc / rp_acc) * 100,
+        if (is.finite(rp_20m) && is.finite(grp_20m)) (rp_20m / grp_20m) * 100 else NA_real_
+      ), 1)
+    ) |> drop_na() |> mutate(x_num = row_number())
+    
+    lignes_ref <- bind_rows(
+      tibble(x = 0.5, xend = nrow(comp) + 0.5, y = 100, Reference = "Record Personnel (100%)"),
+      transmute(comp, x = x_num - 0.35, xend = x_num + 0.35, y = Pct_Record_Groupe, Reference = "Record Groupe")
+    )
+    
+    plafond <- max(c(110, comp$Pct_Record_Groupe + 5), na.rm = TRUE)
+    
+    p <- ggplot(comp, aes(x = Critère)) +
+      geom_col(aes(y = Pct_Seance, fill = Critère), show.legend = FALSE, width = 0.5) +
+      geom_segment(
+        data = lignes_ref,
+        aes(x = x, xend = xend, y = y, yend = y, color = Reference),
+        linewidth = 1.1
+      ) +
+      scale_color_manual(name = "Références", values = c("Record Personnel (100%)" = "red", "Record Groupe" = "#1f77b4")) +
+      ylim(0, plafond) +
+      labs(x = NULL, y = paste("% des Records de", input$sel_athlete)) +
+      theme_minimal()
+    
     ggplotly(p)
   })
-  
-  output$plot_ath_types <- renderPlotly({
-    d <- d_ath() |> count(type)
-    p <- ggplot(d) +
-      aes(x = type, y = n, fill = type) +
-      geom_col(show.legend = FALSE) +
-      scale_fill_manual(values = couleurs_types) +
-      labs(x = NULL, y = "Nombre de séances") +
-      theme_app
-    ggplotly(p)
-  })
-  
-  # ===== 5. COMPARAISON =====
-  
-  d_comp <- reactive({
-    d <- seances_fa()
-    if (input$type_comp != "Toutes") d <- d |> filter(type == input$type_comp)
-    validate(need(nrow(d) > 0, "Aucune séance de ce type pour cette sélection."))
-    d |> mutate(valeur = .data[[input$var_comp]])
-  })
-  
-  nom_variable <- reactive(names(choix_variables)[choix_variables == input$var_comp])
-  
-  output$plot_comp_evol <- renderPlotly({
-    d <- d_comp() |>
-      mutate(semaine = floor_date(date, "week", week_start = 1)) |>
-      group_by(athlete, semaine) |>
-      summarise(valeur = round(mean(valeur), 1), .groups = "drop")
-    p <- ggplot(d) +
-      aes(x = semaine, y = valeur, color = athlete) +
-      geom_line() +
-      geom_point(size = 1) +
-      scale_color_manual(values = couleurs()) +
-      labs(x = NULL, y = nom_variable(), color = "Athlète") +
-      theme_app
-    ggplotly(p)
-  })
-  
-  output$plot_comp_box <- renderPlotly({
-    p <- ggplot(d_comp()) +
-      aes(x = reorder(athlete, valeur, FUN = median), y = valeur, fill = athlete) +
-      geom_boxplot(show.legend = FALSE) +
-      scale_fill_manual(values = couleurs()) +
-      labs(x = NULL, y = nom_variable()) +
-      theme_app
-    ggplotly(p)
-  })
-  
-  # ===== 6. TESTS PHYSIQUES =====
-  
-  d_tests <- reactive({
-    req(input$athletes)
-    d <- tests() |>
-      filter(athlete %in% input$athletes,
-             date >= input$periode[1], date <= input$periode[2])
-    validate(need(nrow(d) > 0, "Aucun test sur la période choisie."))
-    d |> mutate(valeur = .data[[input$test]])
-  })
-  
-  nom_test <- reactive(names(choix_tests)[choix_tests == input$test])
-  
-  output$plot_tests_evol <- renderPlotly({
-    p <- ggplot(d_tests()) +
-      aes(x = date, y = valeur, color = athlete) +
-      geom_line() +
-      geom_point(size = 2) +
-      scale_color_manual(values = couleurs()) +
-      labs(x = NULL, y = nom_test(), color = "Athlète") +
-      theme_app
-    ggplotly(p)
-  })
-  
-  output$plot_tests_dernier <- renderPlotly({
-    d <- d_tests() |>
-      group_by(athlete) |>
-      slice_max(date, n = 1, with_ties = FALSE) |>
-      ungroup()
-    # pour le sprint, le meilleur est le temps le plus petit
-    ordre <- if (input$test == "sprint_200m_s") -d$valeur else d$valeur
-    p <- ggplot(d) +
-      aes(x = reorder(athlete, ordre), y = valeur, fill = athlete) +
-      geom_col(show.legend = FALSE) +
-      coord_flip() +
-      scale_fill_manual(values = couleurs()) +
-      labs(x = NULL, y = nom_test()) +
-      theme_app
-    ggplotly(p)
-  })
-  
-  output$plot_tests_progres <- renderPlotly({
-    d <- d_tests() |>
-      group_by(athlete) |>
-      arrange(date) |>
-      summarise(progres = round(100 * (last(valeur) - first(valeur)) / first(valeur), 1),
-                .groups = "drop")
-    # pour le sprint, un temps plus petit est une amélioration
-    if (input$test == "sprint_200m_s") d$progres <- -d$progres
-    p <- ggplot(d) +
-      aes(x = reorder(athlete, progres), y = progres, fill = athlete) +
-      geom_col(show.legend = FALSE) +
-      coord_flip() +
-      scale_fill_manual(values = couleurs()) +
-      labs(x = NULL,
-           y = if (input$test == "sprint_200m_s") "Amélioration du temps (%)" else "Progression (%)") +
-      theme_app
-    ggplotly(p)
-  })
-  
-  # ===== 7. FRAÎCHEUR =====
-  
-  output$plot_fra_evol <- renderPlotly({
-    req(input$athletes)
-    d <- fraicheur_f() |>
-      filter(athlete %in% input$athletes) |>
-      mutate(fraicheur = round(fraicheur, 1))
-    p <- ggplot(d) +
-      aes(x = date, y = fraicheur, color = athlete) +
-      geom_hline(yintercept = c(5, -10, -25), linetype = "dashed", color = "grey60") +
-      geom_line() +
-      scale_color_manual(values = couleurs()) +
-      labs(x = NULL, y = "Fraîcheur (forme - fatigue)", color = "Athlète") +
-      theme_app
-    ggplotly(p)
-  })
-  
-  output$plot_fra_actuelle <- renderPlotly({
-    req(input$athletes)
-    d <- fraicheur_actuelle() |>
-      filter(athlete %in% input$athletes) |>
-      mutate(fraicheur = round(fraicheur, 1))
-    p <- ggplot(d) +
-      aes(x = reorder(athlete, fraicheur), y = fraicheur, fill = etat) +
-      geom_col() +
-      coord_flip() +
-      scale_fill_manual(values = couleurs_etat) +
-      labs(x = NULL, y = "Fraîcheur", fill = "État") +
-      theme_app
-    ggplotly(p)
-  })
-  
-  # ===== 8. DONNÉES =====
-  
-  donnees_affichees <- reactive({
-    if (input$jeu == "seances") seances() else tests()
-  })
-  
-  output$table_donnees <- renderDT({
-    datatable(donnees_affichees(), rownames = FALSE,
-              options = list(pageLength = 10, scrollX = TRUE))
-  })
-  
-  output$telecharger <- downloadHandler(
-    filename = function() paste0(input$jeu, ".csv"),
-    content = function(file) write.csv(donnees_affichees(), file, row.names = FALSE)
-  )
 }
 
-
-# =====================================================================
-# LANCEMENT
-# =====================================================================
 shinyApp(ui = ui, server = server)
