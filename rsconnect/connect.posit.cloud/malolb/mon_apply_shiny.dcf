@@ -1,0 +1,14 @@
+name: mon_apply_shiny
+title: Mon_apply_shiny
+username: malolb
+account: malolb
+server: connect.posit.cloud
+hostUrl: https://api.connect.posit.cloud/v1
+appId: 01a27adc-8cfc-8145-029e-221e137c1ac0
+appGuid:
+bundleId:
+url: https://connect.posit.cloud/malolb/content/01a27adc-8cfc-8145-029e-221e137c1ac0
+version: 1
+asMultiple: FALSE
+asStatic: FALSE
+ignoredFiles: projet_rollers

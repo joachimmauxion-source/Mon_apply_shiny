@@ -2,6 +2,7 @@ library(shiny)
 library(tidyverse)
 library(plotly)
 library(DT)
+library(rsconnect)
 
 fichiers_roller <- list.files(path = ".", pattern = "\\.(txt|csv)$", ignore.case = TRUE, recursive = TRUE, full.names = TRUE)
 if (length(fichiers_roller) == 0) {
